@@ -22,6 +22,8 @@ cfg_if::cfg_if! {
             pub fn update(&self, _state: u32, _buf: &[u8]) -> u32 {
                 match *self {}
             }
+
+            pub fn for_each_supported(_f: impl FnMut(Self)) {}
         }
     }
 }
