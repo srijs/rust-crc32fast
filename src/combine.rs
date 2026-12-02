@@ -45,7 +45,8 @@ const fn x8n(len: u64) -> u32 {
     not(all(
         stable_arm_crc32_intrinsics,
         target_arch = "aarch64",
-        target_feature = "neon"
+        target_feature = "neon",
+        target_endian = "little"
     )),
     allow(dead_code)
 )]
