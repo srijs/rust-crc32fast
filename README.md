@@ -39,9 +39,9 @@ This crate contains multiple CRC32 implementations:
 
 - A fast baseline implementation which processes up to 16 bytes per iteration
 - An optimized implementation for modern `x86` using `sse` and `pclmulqdq` instructions
-- Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`)
-  registers, folding many independent streams per instruction (compiled with Rust 1.89+; the
-  crate's minimum supported Rust version is otherwise unchanged)
+- Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f` and
+  `avx512vl`) registers, folding many independent streams per instruction (compiled with Rust
+  1.89+; the crate's minimum supported Rust version is otherwise unchanged)
 - An optimized implementation for `aarch64` using `crc32` instructions, with a 3-way interleaved
   variant that hides instruction latency on larger inputs, and, from 64 bytes on CPUs with `pmull`
   (the `aes` feature), one that folds 4 to 16 independent streams with carry-less multiplies
@@ -59,7 +59,7 @@ optimal implementation for the current CPU feature set.
 
 Due to the use of SIMD intrinsics for the optimized implementations, this crate contains some amount of `unsafe` code.
 
-In order to ensure memory safety, the relevant code has been fuzz tested using `libFuzzer` (via [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)) with millions of iterations in both `debug` and `release` build settings. You can inspect the test setup in the `fuzz` sub-directory, which also has instructions on how to run the tests yourself.
+In order to ensure memory safety, the relevant code has been fuzz tested using `libFuzzer` (via [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)) with millions of iterations in both `debug` and `release` build settings. The fuzz target runs every SIMD implementation the CPU supports and checks each against the table-based one. You can inspect the test setup in the `fuzz` sub-directory, which also has instructions on how to run the tests yourself.
 
 On top of that, every commit is tested using an address sanitizer in CI to catch any out of bounds memory accesses.
 
