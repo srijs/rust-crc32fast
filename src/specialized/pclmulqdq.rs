@@ -60,23 +60,31 @@ use arch::__m128i;
 use arch::{__m256i, __m512i};
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
+///
+/// Each kind's value is its code in `State::detect`'s cache (see `encode`), so that a kind read
+/// from the cache needs no translation on its way to `State::update`. The values are spread across
+/// a byte: with values next to each other, the compiler picks the kernel in `crc32fast::hash` with
+/// a jump table rather than compares, which is slower, above all after other work. On an Emerald
+/// Rapids, after a millisecond of other work, 64 bytes took 88 ns with codes 2 to 6 and 64 ns with
+/// these.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
+#[repr(u8)]
 enum Kind {
     /// 128-bit `PCLMULQDQ`.
-    Sse,
+    Sse = 0x33,
     /// 256-bit `VPCLMULQDQ`, 8 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx2,
+    Avx2 = 0x66,
     /// 256- and 512-bit `VPCLMULQDQ` with `AVX-512`.
     #[cfg(stable_vpclmulqdq)]
-    Avx512,
+    Avx512 = 0x99,
     /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
     #[cfg(stable_vpclmulqdq)]
-    Avx512Amd,
+    Avx512Amd = 0xCC,
     /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
     #[cfg(stable_vpclmulqdq)]
-    Avx512IceLake,
+    Avx512IceLake = 0xFF,
 }
 
 impl Kind {
@@ -85,15 +93,7 @@ impl Kind {
     fn encode(kind: Option<Kind>) -> u8 {
         match kind {
             None => 1,
-            Some(Kind::Sse) => 2,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx2) => 3,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512) => 4,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512Amd) => 5,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512IceLake) => 6,
+            Some(kind) => kind as u8,
         }
     }
 
@@ -101,15 +101,15 @@ impl Kind {
     #[inline]
     fn decode(code: u8) -> Option<Kind> {
         match code {
-            2 => Some(Kind::Sse),
+            0x33 => Some(Kind::Sse),
             #[cfg(stable_vpclmulqdq)]
-            3 => Some(Kind::Avx2),
+            0x66 => Some(Kind::Avx2),
             #[cfg(stable_vpclmulqdq)]
-            4 => Some(Kind::Avx512),
+            0x99 => Some(Kind::Avx512),
             #[cfg(stable_vpclmulqdq)]
-            5 => Some(Kind::Avx512Amd),
+            0xCC => Some(Kind::Avx512Amd),
             #[cfg(stable_vpclmulqdq)]
-            6 => Some(Kind::Avx512IceLake),
+            0xFF => Some(Kind::Avx512IceLake),
             _ => {
                 debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
                 None
@@ -989,14 +989,24 @@ mod test {
         }
     }
 
-    /// Each code from 1 to the number of kinds, `None` included, decodes to a kind that encodes
-    /// back to it. So `encode` maps the kinds one to one onto those codes, never 0 ("not detected
-    /// yet"), and `decode` maps each back.
+    /// Every kind, and `None`, encodes to a code that decodes back to it and is never 0 ("not
+    /// detected yet").
     #[test]
     fn detection_cache_round_trips_every_kind() {
-        let kinds = if cfg!(stable_vpclmulqdq) { 6 } else { 2 };
-        for code in 1..=kinds {
-            assert_eq!(Kind::encode(Kind::decode(code)), code);
+        #[cfg(stable_vpclmulqdq)]
+        let kinds = [
+            Kind::Sse,
+            Kind::Avx2,
+            Kind::Avx512,
+            Kind::Avx512Amd,
+            Kind::Avx512IceLake,
+        ];
+        #[cfg(not(stable_vpclmulqdq))]
+        let kinds = [Kind::Sse];
+        for kind in kinds.map(Some).into_iter().chain([None]) {
+            let code = Kind::encode(kind);
+            assert_ne!(code, 0);
+            assert_eq!(Kind::decode(code), kind);
         }
     }
 
