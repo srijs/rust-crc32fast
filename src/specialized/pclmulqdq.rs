@@ -383,16 +383,19 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 /// which show when the calls alternate with other work:
 ///
 /// - Ice Lake lowers its clock speed after even a short CRC with them: the code that runs from
-///   about 0.1 to 1 ms after it takes 2% longer, and 3% longer while CRCs keep coming.
+///   about 0.1 to 1 ms after it takes 1.4 to 2.5% longer, and up to 2.5% longer while CRCs keep
+///   coming.
 /// - On Emerald Rapids and Granite Rapids, they're slow to start after a pause: a 1 KiB CRC that
-///   follows 45 microseconds of other work takes about 60% longer with 512-bit vectors than with
-///   256-bit ones.
+///   follows 45 microseconds of other work takes about 65% longer with 512-bit vectors than with
+///   256-bit ones. On some Emerald Rapids hosts, the code in the 5 microseconds after such a CRC
+///   also takes 15 to 24% longer.
 ///
 /// On AMD's Zen 4 and Zen 5, neither happens: the code after the CRC runs at full speed. Still, a
-/// CRC that follows other work only gains from 512-bit vectors from 256 bytes on: on a Zen 5, after
-/// a microsecond of other work, 256 bytes take 27.4 ns with them against 28.0 ns without, and
-/// 512 bytes 28.8 against 31.6 ns, but 192 bytes 27.6 against 26.9 ns and 128 bytes 25.6 against
-/// 25.2 ns. Below this cutover the AMD kernel folds with 256-bit vectors, as the others do.
+/// CRC that follows other work only gains from 512-bit vectors from about 256 bytes on: on a Zen 5,
+/// after a microsecond of other work, 512 bytes take 29.1 ns with them against 31.4 ns without and
+/// 256 bytes about the same (27.5 against 27.3 ns, and equal in three of four code layouts), but
+/// 192 bytes 27.5 against 27.2 ns. Below this cutover the AMD kernel folds with 256-bit vectors, as
+/// the others do.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES_AMD: usize = 256;
 
@@ -425,13 +428,13 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 ///
 /// It uses 256-bit vectors from 32 bytes, as the `AVX-512` kernels do below their 512-bit cutover.
 /// That has a cost for a short CRC that follows other work, while the 256-bit units start up: on
-/// an Alder Lake, after a microsecond of other work, 32 bytes take 22.2 ns against 20.0 ns with
-/// 128-bit vectors, and 128 bytes 26.0 against 24.6 ns (on a Zen 5, 32 bytes: 22.1 against
-/// 21.2 ns). Folding inputs below 128 bytes with 128-bit vectors instead takes back about half of
-/// that, but costs more where calls come back to back with lengths that vary, since a choice of
-/// width by length adds a branch that can't be predicted: with lengths from 16 to 256 bytes, a CRC
-/// takes 14.8 ns on that Alder Lake as it is, 15.8 ns with that change, and 16.0 ns with 128-bit
-/// vectors throughout.
+/// an Alder Lake, after a microsecond of other work, 32 bytes take 22.0 ns against 19.8 ns with
+/// 128-bit vectors, and 64 bytes 23.9 against 22.5 ns (on a Zen 5, 32 bytes: 22.4 against
+/// 21.4 ns). Folding inputs below 128 bytes with 128-bit vectors instead takes back a fifth to a
+/// half of that, but costs more where calls come back to back with lengths that vary, since a
+/// choice of width by length adds a branch that can't be predicted: with lengths from 16 to 256
+/// bytes, a CRC takes 15.1 ns on that Alder Lake as it is, 16.2 ns with that change, and 16.0 ns
+/// with 128-bit vectors throughout.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
 unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
