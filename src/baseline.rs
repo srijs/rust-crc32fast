@@ -49,9 +49,158 @@ fn fold_4(crc: u32, block: &[u8]) -> u32 {
         ^ CRC32_TABLE[0x3][(w0 & 0xFF) as usize]
 }
 
+// Table-free folding
+//
+// A CRC is the remainder of the message modulo the CRC polynomial, over GF(2), so adding a
+// multiple of that polynomial to the message doesn't change the CRC. One sparse multiple is
+// `x^2400 + x^1240 + x^936 + x^712 + 1`, the eighth power of `x^300 + x^155 + x^117 + x^89 + 1`.
+// Added with its top term on a byte, it clears that byte and XORs it into the bytes 145, 183, 211,
+// and 300 places later. Clearing every byte in turn replaces byte `i` with
+//
+//     t[i] = message[i] ^ t[i - 145] ^ t[i - 183] ^ t[i - 211] ^ t[i - 300]
+//
+// and leaves only the last 300 bytes for the tables. No value depends on a value fewer than 145
+// bytes back, so the fold handles whole words at a time. The idea is from Sam Russell, "Chorba: A
+// novel CRC32 implementation" (<https://arxiv.org/abs/2412.16398>).
+
+/// Distances, in bytes, from a folded byte to the bytes that it's XORed into.
+const TAPS: [usize; 4] = [145, 183, 211, 300];
+/// Length of the ring that holds the latest values of `t`.
+const LAP: usize = 320;
+/// Number of bytes left for the tables: the furthest tap, rounded up to a multiple of 16.
+const UNFOLDED: usize = 304;
+/// Shortest input that's folded. The tables are faster for shorter inputs, and for all inputs on
+/// targets without fast unaligned loads, such as RISC-V and bare-metal Arm. ARMv6 builds with
+/// strict alignment, and stable `cfg` can't tell it from ARMv7, so 32-bit Arm keeps the tables. So
+/// does x86 without SSE2, where the fold wins only on long inputs.
+const FOLD_MIN: usize = if cfg!(any(
+    target_arch = "x86_64",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "wasm32",
+    all(target_arch = "x86", target_feature = "sse2"),
+    all(
+        any(target_arch = "aarch64", target_arch = "loongarch64"),
+        not(target_os = "none")
+    ),
+)) {
+    2 * LAP
+} else {
+    usize::MAX
+};
+
+/// Reads the word at `i`. The fold only XORs, so the byte order doesn't matter.
+#[inline(always)]
+fn word(bytes: &[u8], i: usize) -> u64 {
+    u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+/// Folds words `lo..hi` of a lap of `msg` into the ring, two at a time.
+///
+/// The caller splits the lap where a tap stops reading the previous lap. Every read is then a
+/// fixed distance from its write, and the compiler unrolls the loop. Interleaving the loads of
+/// two words keeps their XORs in the same order, so that the compiler pairs the words into
+/// vectors. The `last` lap skips the taps that read the lap itself, which leaves `msg` plus what
+/// the previous lap carries into it.
+#[inline(always)]
+fn fold_words(ring: &mut [u8; LAP + 16], msg: &[u8], lo: usize, hi: usize, last: bool) {
+    for w in (lo..hi).step_by(2) {
+        let mut x = [word(msg, 8 * w), word(msg, 8 * w + 8)];
+        for &tap in &TAPS {
+            if 8 * lo < tap || !last {
+                let at = (8 * lo + LAP - tap) % LAP + 8 * (w - lo);
+                x[0] ^= word(ring, at);
+                x[1] ^= word(ring, at + 8);
+            }
+        }
+        ring[8 * w..8 * w + 8].copy_from_slice(&x[0].to_ne_bytes());
+        ring[8 * w + 8..8 * w + 16].copy_from_slice(&x[1].to_ne_bytes());
+    }
+}
+
+/// Folds a lap of `msg` into the ring: `LAP` bytes, or `UNFOLDED` bytes for the `last` lap.
+///
+/// The runs are short and split at multiples of 16 bytes, so that the compiler unrolls each one
+/// and pairs its words into vectors.
+#[inline(always)]
+fn fold_lap(ring: &mut [u8; LAP + 16], msg: &[u8], last: bool) {
+    let turn = TAPS.map(|tap| (tap + 15) / 16 * 2);
+    fold_words(ring, msg, 0, 2, last);
+    // A read that starts in the last 15 bytes of the ring continues in a copy of this lap's first
+    // 16 bytes, or in zeros for the last lap. Copying word by word lets each load take its value
+    // from a single store.
+    for i in [0, 8] {
+        let x = if last { 0 } else { word(ring, i) };
+        ring[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
+    }
+    fold_words(ring, msg, 2, turn[0] / 2, last);
+    fold_words(ring, msg, turn[0] / 2, turn[0], last);
+    fold_words(ring, msg, turn[0], turn[1], last);
+    fold_words(ring, msg, turn[1], turn[2], last);
+    fold_words(ring, msg, turn[2], turn[3], last);
+    if !last {
+        fold_words(ring, msg, turn[3], LAP / 8, last);
+    }
+}
+
+/// Folds `laps` and then the last lap, `rest`, into the ring. Out of line, so that loads address
+/// the ring from its start. Wasm engines on arm64 encode the smaller offsets in the instruction.
+#[inline(never)]
+fn fold_laps(ring: &mut [u8; LAP + 16], laps: &[u8], rest: &[u8; UNFOLDED]) {
+    for lap in laps.chunks_exact(LAP) {
+        fold_lap(ring, lap, false);
+    }
+    fold_lap(ring, rest, true);
+}
+
+/// `LAP` zeros, which stand in for a lap before the first, and then the ring. The alignment keeps
+/// the 16-byte stores of a lap from straddling cache lines and pages.
+#[repr(align(64))]
+struct Ring([u8; 2 * LAP + 16]);
+
+/// Folds all but the last `UNFOLDED` bytes of `buf`, then finishes with the tables. Out of line,
+/// so that shorter inputs don't pay for the ring.
+#[inline(never)]
+fn update_fold(prev: u32, buf: &[u8]) -> u32 {
+    let (folded, rest) = buf.split_at(buf.len() - UNFOLDED);
+    let (first, laps) = folded.split_at(folded.len() % LAP);
+    let t = &mut Ring([0; 2 * LAP + 16]).0;
+    // The first lap is partial and ends where the ring does. Seed the state where the furthest
+    // tap of the first four bytes reads it.
+    let at = LAP - first.len();
+    t[at + LAP - TAPS[3]..][..4].copy_from_slice(&(!prev).to_le_bytes());
+    // Fold the first lap 16 bytes per step. A step only overwrites what it computes, so an extra
+    // first step that overlaps the next one covers a length that isn't a multiple of 16.
+    let mut step = |at: usize, msg: &[u8]| {
+        let t = &mut t[at..][..LAP + 16];
+        for i in [0, 8] {
+            let mut x = word(msg, i);
+            for &tap in &TAPS {
+                x ^= word(t, LAP + i - tap);
+            }
+            t[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
+        }
+    };
+    let odd = first.len() % 16;
+    if odd != 0 {
+        step(at, buf);
+    }
+    for (i, msg) in first[odd..].chunks_exact(16).enumerate() {
+        step(at + odd + 16 * i, msg);
+    }
+    let ring: &mut [u8; LAP + 16] = (&mut t[LAP..]).try_into().unwrap();
+    fold_laps(ring, laps, rest.try_into().unwrap());
+    // The ring now starts with a message whose CRC from a zero state equals the CRC so far.
+    update_fast_16(!0, &ring[..UNFOLDED])
+}
+
 pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const UNROLL: usize = 4;
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
+
+    if buf.len() >= FOLD_MIN {
+        return update_fold(prev, buf);
+    }
 
     let mut crc = !prev;
 
@@ -132,6 +281,20 @@ mod test {
     quickcheck::quickcheck! {
         fn fast_16_is_the_same_as_slow(crc: u32, bytes: Vec<u8>) -> bool {
             super::update_fast_16(crc, &bytes) == super::update_slow(crc, &bytes)
+        }
+    }
+
+    // Every length from the shortest that `update_fold` takes to four laps past it, and a few
+    // long ones.
+    #[test]
+    fn fold_is_the_same_as_slow() {
+        let data: Vec<u8> = (0..70_016u32).map(|i| ((i * 0x9E37) >> 11) as u8).collect();
+        let lens = super::UNFOLDED..super::UNFOLDED + 4 * super::LAP;
+        for len in lens.chain([4096, 65_536, 70_001]) {
+            let crc = (len as u32).wrapping_mul(0x9E37_79B9);
+            let bytes = &data[len % 8..][..len];
+            let slow = super::update_slow(crc, bytes);
+            assert_eq!(super::update_fold(crc, bytes), slow, "{len}");
         }
     }
 }

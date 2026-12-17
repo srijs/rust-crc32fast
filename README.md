@@ -37,7 +37,8 @@ let checksum = hasher.finalize();
 
 This crate contains multiple CRC32 implementations:
 
-- A fast baseline implementation which processes up to 16 bytes per iteration
+- A fast baseline implementation: slicing-by-16, and from 640 bytes on most targets a
+  table-free XOR fold
 - An optimized implementation for modern `x86` using `sse` and `pclmulqdq` instructions
 - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`)
   registers, folding many independent streams per instruction (compiled with Rust 1.89+; the
