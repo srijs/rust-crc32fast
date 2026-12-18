@@ -462,7 +462,7 @@ mod test {
                 .chain([1000, 4095, 4096, 4097, 4111, 4352, 5000]);
             for second in seconds {
                 for third in [0, 5, 16, 17, 33, 280] {
-                    let crc = 0x1234_5678 ^ (first * 0x0101_0101) as u32;
+                    let crc = 0x1234_5678 ^ (first as u32).wrapping_mul(0x0101_0101);
                     let whole = &data[first % 5..][..first + second + third];
                     let (a, rest) = whole.split_at(first);
                     let (b, c) = rest.split_at(second);
