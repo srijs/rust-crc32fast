@@ -31,8 +31,8 @@
 //! - A fast baseline implementation: slicing-by-16, and from 640 bytes on most targets a
 //!   table-free XOR fold
 //! - An optimized implementation for modern `x86` using `sse` and `pclmulqdq` instructions
-//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`)
-//!   registers (available when built with Rust 1.89 or newer)
+//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`
+//!   and `avx512vl`) registers (available when built with Rust 1.89 or newer)
 //! - An optimized implementation for `aarch64` using `crc32` instructions, interleaving three
 //!   chains on larger inputs, and from 64 bytes on CPUs with `pmull` (the `aes` feature), one that
 //!   folds 4 to 16 independent streams with carry-less multiplies
@@ -121,6 +121,19 @@ impl Hasher {
             state: init,
             spec: Some(specialized::State::new()?),
         })
+    }
+
+    #[doc(hidden)]
+    // Internal-only API. Don't use. Calls `f` with a `Hasher` for each SIMD implementation the CPU
+    // supports, not just the one `new` picks, so the fuzz target can exercise all of them.
+    pub fn internal_for_each_specialized(init: u32, amount: u64, mut f: impl FnMut(Self)) {
+        specialized::State::for_each_supported(|spec| {
+            f(Hasher {
+                amount,
+                state: init,
+                spec: Some(spec),
+            })
+        });
     }
 
     /// Process the given byte slice and update the hash state.
