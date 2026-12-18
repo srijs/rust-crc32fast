@@ -40,7 +40,7 @@ const fn x8n(len: u64) -> u32 {
 
 /// The constants that fold a 128-bit accumulator forward by `bits` bits with two carry-less
 /// multiplies: `(x^(bits + 32), x^(bits - 32))` modulo p(x), reflected, as 33-bit values (the
-/// `K1`..`K4` of `specialized/pclmulqdq.rs`, which a test checks).
+/// `K1`..`K4` of `specialized/pclmulqdq.rs`, which a test checks). `bits` is a multiple of 8.
 #[cfg_attr(
     not(all(
         stable_arm_crc32_intrinsics,
@@ -51,9 +51,39 @@ const fn x8n(len: u64) -> u32 {
     allow(dead_code)
 )]
 pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
+    // x^(2^32 - 1) is 1 modulo p(x), so that many more bits give the power below x^0.
+    const ORDER: u64 = 0xFFFF_FFFF;
     [
-        (x8n((bits + 32) / 8) as u64) << 1,
-        (x8n((bits - 32) / 8) as u64) << 1,
+        (x8n(bits / 8 + 4) as u64) << 1,
+        (x8n((bits / 8 + ORDER - 4) % ORDER) as u64) << 1,
+    ]
+}
+
+/// Returns `fold_keys(bits + 8)` from `fold_keys(bits)`, with one multiply for each key where
+/// `fold_keys` takes dozens: the compiler works out a table of keys this way in a fraction of
+/// the time.
+#[cfg_attr(
+    not(all(
+        safe_arch_intrinsics,
+        any(
+            all(
+                target_feature = "sse2",
+                any(target_arch = "x86", target_arch = "x86_64")
+            ),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )
+    )),
+    allow(dead_code)
+)]
+pub(crate) const fn next_fold_keys(keys: [u64; 2]) -> [u64; 2] {
+    const X8: u32 = x8n(1);
+    [
+        (multiply(X8, (keys[0] >> 1) as u32) as u64) << 1,
+        (multiply(X8, (keys[1] >> 1) as u32) as u64) << 1,
     ]
 }
 
@@ -109,6 +139,18 @@ pub(crate) fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     }
 
     p ^ crc2
+}
+
+#[test]
+fn next_fold_keys_match_fold_keys() {
+    for bytes in 1..600 {
+        assert_eq!(
+            next_fold_keys(fold_keys(8 * bytes)),
+            fold_keys(8 * bytes + 8),
+            "after {} bytes",
+            bytes
+        );
+    }
 }
 
 #[test]

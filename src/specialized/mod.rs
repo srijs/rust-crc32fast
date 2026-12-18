@@ -6,22 +6,56 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
-        pub use self::pclmulqdq::State;
+        pub use self::pclmulqdq::{Acc, State};
     } else if #[cfg(all(stable_arm_crc32_intrinsics, target_arch = "aarch64"))] {
         #[allow(unsafe_code)]
         mod aarch64;
-        pub use self::aarch64::State;
+        pub use self::aarch64::{Acc, State};
     } else {
-        #[derive(Clone)]
+        #[derive(Clone, Copy)]
+        pub enum Acc {}
+
+        #[derive(Clone, Copy)]
         pub enum State {}
         impl State {
+            pub const MIN_FOLD_BYTES: usize = usize::MAX;
+            pub const FOLDS_SHORT: bool = false;
+
             pub fn new() -> Option<Self> {
                 None
             }
 
-            pub fn update(&self, _state: u32, _buf: &[u8]) -> u32 {
-                match *self {}
+            pub fn update(self, _sum: Sum, _buf: &[u8], _fold: bool) -> Sum {
+                match self {}
             }
+
+            pub fn eager(self, _state: u32, _buf: &[u8]) -> u32 {
+                match self {}
+            }
+
+            pub fn update_short(self, _state: u32, _buf: &[u8]) -> u32 {
+                match self {}
+            }
+        }
+    }
+}
+
+/// What a `Hasher` keeps of its input so far.
+#[derive(Clone, Copy)]
+pub enum Sum {
+    /// Its CRC.
+    Crc(u32),
+    /// 128 bits that a hardware kernel folded it into, and that nothing has reduced to a CRC.
+    Acc(Acc),
+}
+
+impl Sum {
+    /// The CRC, of a `Sum` from an `update` that wasn't told to fold.
+    #[inline]
+    pub fn crc(self) -> u32 {
+        match self {
+            Sum::Crc(crc) => crc,
+            Sum::Acc(_) => unreachable!("`update` only folds when told to"),
         }
     }
 }
