@@ -45,6 +45,7 @@ const fn x8n(len: u64) -> u32 {
     not(all(
         stable_arm_crc32_intrinsics,
         target_arch = "aarch64",
+        any(feature = "std", target_feature = "crc"),
         target_feature = "neon",
         target_endian = "little"
     )),
@@ -60,7 +61,11 @@ pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
 /// Builds tables that append `len` zero bytes to a CRC state a byte at a time: the new state is
 /// the XOR of `table[k][(state >> (8 * k)) & 0xFF]` for `k` in `0..4`.
 #[cfg_attr(
-    not(all(stable_arm_crc32_intrinsics, target_arch = "aarch64")),
+    not(all(
+        stable_arm_crc32_intrinsics,
+        target_arch = "aarch64",
+        any(feature = "std", target_feature = "crc")
+    )),
     allow(dead_code)
 )]
 pub(crate) const fn shift_table(len: u64) -> [[u32; 256]; 4] {
@@ -80,7 +85,11 @@ pub(crate) const fn shift_table(len: u64) -> [[u32; 256]; 4] {
 
 /// Appends the zero bytes `table` was built for to the CRC state `state`.
 #[cfg_attr(
-    not(all(stable_arm_crc32_intrinsics, target_arch = "aarch64")),
+    not(all(
+        stable_arm_crc32_intrinsics,
+        target_arch = "aarch64",
+        any(feature = "std", target_feature = "crc")
+    )),
     allow(dead_code)
 )]
 #[inline(always)]
