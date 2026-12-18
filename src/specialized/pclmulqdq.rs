@@ -84,11 +84,13 @@ impl State {
         {
             #[cfg(stable_vpclmulqdq)]
             {
-                if cfg!(target_feature = "avx512f") && cfg!(target_feature = "vpclmulqdq") {
-                    return Some(Kind::Avx512);
-                }
-                if cfg!(target_feature = "avx2") && cfg!(target_feature = "vpclmulqdq") {
-                    return Some(Kind::Avx2);
+                if cfg!(target_feature = "vpclmulqdq") {
+                    if cfg!(target_feature = "avx512f") {
+                        return Some(Kind::Avx512);
+                    }
+                    if cfg!(target_feature = "avx2") {
+                        return Some(Kind::Avx2);
+                    }
                 }
             }
 
@@ -127,13 +129,16 @@ impl State {
             && is_x86_feature_detected!("sse4.1")
             && is_x86_feature_detected!("ssse3")
         {
+            // Both wide kernels need VPCLMULQDQ, so check it once, first.
             #[cfg(stable_vpclmulqdq)]
             {
-                if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq") {
-                    return Some(Kind::Avx512);
-                }
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-                    return Some(Kind::Avx2);
+                if is_x86_feature_detected!("vpclmulqdq") {
+                    if is_x86_feature_detected!("avx512f") {
+                        return Some(Kind::Avx512);
+                    }
+                    if is_x86_feature_detected!("avx2") {
+                        return Some(Kind::Avx2);
+                    }
                 }
             }
 
@@ -151,11 +156,19 @@ impl State {
 
     #[inline]
     pub fn update(&self, state: u32, buf: &[u8]) -> u32 {
+        #[cfg(feature = "std")]
+        let kind = self.kind;
+        // Without `std`, `detect` only reads compile-time target features, so it returns the same
+        // constant that `new` stored. Matching on the constant lets the compiler drop the kernels
+        // that can never be selected.
+        #[cfg(not(feature = "std"))]
+        let kind = Self::detect().unwrap_or(self.kind);
+
         // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
-        // `detect` checked every feature listed on the kernel for `self.kind`, and `kind` can't be
+        // `detect` checked every feature listed on the kernel for `kind`, and `self.kind` can't be
         // changed after `new`.
         unsafe {
-            match self.kind {
+            match kind {
                 Kind::Sse => calculate(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx2 => calculate_avx2(state, buf),
