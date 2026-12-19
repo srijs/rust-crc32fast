@@ -18,7 +18,7 @@
 #![allow(clippy::incompatible_msrv)]
 
 use super::arch;
-use super::{FOLD_1024, FOLD_128, FOLD_2048};
+use super::{FOLD_1024, FOLD_128, FOLD_2048, FOLD_256, FOLD_512};
 use crate::combine::{fold_keys, next_fold_keys};
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
@@ -293,9 +293,8 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
-    // The accumulator is a vector too: 16 streams from 4096 bytes with it, as `calculate_pmull`
-    // has them.
-    let (x, rest) = if data.len() + 16 < 4096 {
+    // 16 streams from 4096 bytes, as `calculate_pmull` has them.
+    let (x, rest) = if data.len() < 4096 {
         fold_long::<8>(x, data, FOLD_1024)
     } else {
         fold_long::<16>(x, data, FOLD_2048)
@@ -303,13 +302,15 @@ extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x
     fold_into(x, rest)
 }
 
-/// Folds whole rounds of `N` vectors of `data` into the accumulator `x` with `N` streams, as
-/// `fold_streams` does, and returns it with the rest of `data`, which is less than a round. `k`
-/// folds a vector `N` vectors forward. `data` has at least `N - 1` vectors.
+/// Folds whole rounds of `N` vectors of `data` into the accumulator `x` with `N` streams, 8 or
+/// 16, as `fold_streams` does, and returns it with the rest of `data`, which is less than 8
+/// vectors. `k` folds a vector `N` vectors forward. `data` has at least `N` vectors.
 ///
-/// The accumulator starts the first stream as it is. Folded onto the first vector of `data`
-/// instead, it would leave input that came as one vector and a power of two more, which is
-/// what follows a CRC, one vector short of whole rounds.
+/// The accumulator is `N` vectors before the last stream's first vector, so it folds onto that
+/// one with `k`. The streams then halve towards the last one, with one key for each level as
+/// in `fold_streams`: a key for each stream costs more, as the compiler builds every key in
+/// general registers. The last stream only takes XORs on the way, so the next call waits for
+/// one multiply here, and for one in each round.
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_long<const N: usize>(
@@ -317,27 +318,50 @@ fn fold_long<const N: usize>(
     mut data: &[u8],
     k: [u64; 2],
 ) -> (arch::uint64x2_t, &[u8]) {
-    debug_assert!(N <= MAX_SHORT && data.len() >= 16 * (N - 1));
+    debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
+    let k = keys(k);
     let mut v = [x; N];
-    for s in v[1..].iter_mut() {
+    for s in v.iter_mut() {
         *s = get(&mut data);
     }
+    v[N - 1] = fold(x, v[N - 1], k);
 
-    let k = keys(k);
+    // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
+    // 8 streams another way on Linux, which a Neoverse N2 runs 8% slower.
     while data.len() >= 16 * N {
-        for s in v.iter_mut() {
-            *s = fold(*s, get(&mut data), k);
+        let (round, rest) = data.split_at(16 * N);
+        for i in 0..N {
+            v[i] = fold(v[i], load(&round[16 * i..]), k);
+        }
+        data = rest;
+    }
+
+    // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
+    if N == 16 {
+        let k = keys(FOLD_1024);
+        for i in 0..8 {
+            v[i + 8] = fold(v[i], v[i + 8], k);
+        }
+        if data.len() >= 16 * 8 {
+            for s in v[8..].iter_mut() {
+                *s = fold(*s, get(&mut data), k);
+            }
         }
     }
 
-    // Each stream straight to the last one, with the keys for its distance: no fold waits for
-    // another, and no branch depends on what is left. The accumulator's stream goes last, as
-    // the next call waits for it.
-    let mut sum = v[N - 1];
-    for i in (0..N - 1).rev() {
-        sum = fold(v[i], sum, keys_from(keys_at(16 * (N - 1 - i))));
-    }
-    (sum, data)
+    // The 8 halve to the last one. What the others fold to goes onto it in one XOR.
+    let v = &v[N - 8..];
+    let k = keys(FOLD_512);
+    let (a, b, c) = (
+        fold(v[0], v[4], k),
+        fold(v[1], v[5], k),
+        fold(v[2], v[6], k),
+    );
+    let sum = fold(v[3], arch::vdupq_n_u64(0), k);
+    let k = keys(FOLD_256);
+    let (a, sum) = (fold(a, c, k), fold(b, sum, k));
+    let sum = fold(a, sum, keys(FOLD_128));
+    (arch::veorq_u64(v[7], sum), data)
 }
 
 /// Returns the CRC of the input that the accumulator `x` holds: the CRC of its 16 bytes from a

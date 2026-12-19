@@ -459,7 +459,7 @@ mod test {
         for first in firsts {
             let seconds = (0..300)
                 .chain((300..600).step_by(7))
-                .chain([1000, 4095, 4096, 4097, 4111, 4352, 5000]);
+                .chain([1000, 4095, 4096, 4097, 4111, 4223, 4224, 4351, 4352, 5000]);
             for second in seconds {
                 for third in [0, 5, 16, 17, 33, 280] {
                     let crc = 0x1234_5678 ^ (first as u32).wrapping_mul(0x0101_0101);
