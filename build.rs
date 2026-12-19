@@ -7,7 +7,15 @@ fn main() {
         if minor_version >= 80 {
             println!("cargo:rustc-check-cfg=cfg(stable_arm_crc32_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
+            println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
+        }
+
+        // rustc 1.87 made an intrinsic safe to call in a function that enables its target
+        // features, and 1.86 let that function be safe. The kernels that fold into a `Hasher`'s
+        // accumulator are written that way, without `unsafe`, so older toolchains leave them out.
+        if minor_version >= 87 {
+            println!("cargo:rustc-cfg=safe_arch_intrinsics");
         }
 
         // rustc 1.89 stabilized the x86 VPCLMULQDQ intrinsics (256-bit AVX2 and 512-bit AVX-512):
