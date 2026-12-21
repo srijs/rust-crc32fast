@@ -7,6 +7,7 @@ fn main() {
         if minor_version >= 80 {
             println!("cargo:rustc-check-cfg=cfg(stable_arm_crc32_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
+            println!("cargo:rustc-check-cfg=cfg(opt_level_0)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
 
@@ -16,6 +17,11 @@ fn main() {
         if minor_version >= 89 {
             println!("cargo:rustc-cfg=stable_vpclmulqdq");
         }
+    }
+
+    // Unoptimized builds keep the portable path on the tables, which don't rely on inlining.
+    if env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        println!("cargo:rustc-cfg=opt_level_0");
     }
 }
 
