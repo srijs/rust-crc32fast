@@ -69,16 +69,17 @@ const TAPS: [usize; 4] = [145, 183, 211, 300];
 const LAP: usize = 320;
 /// Number of bytes left for the tables: the furthest tap, rounded up to a multiple of 16.
 const UNFOLDED: usize = 304;
-/// Shortest input that's folded. The tables are faster for shorter inputs, and for all inputs on
-/// targets without fast unaligned loads, such as RISC-V and bare-metal Arm. ARMv6 builds with
-/// strict alignment, and stable `cfg` can't tell it from ARMv7, so 32-bit Arm keeps the tables. So
-/// does x86 without SSE2, where the fold wins only on long inputs.
+/// Shortest input that's folded, except in wasm (see `BITS_MIN`). The tables are faster for shorter
+/// inputs, and for all inputs on targets without fast unaligned loads, such as RISC-V and bare-metal
+/// Arm. ARMv6 builds with strict alignment, and stable `cfg` can't tell it from ARMv7, so 32-bit Arm
+/// keeps the tables. So does x86 without SSE2, where the fold wins only on long inputs, and 32-bit
+/// x86 in size-optimized builds.
 const FOLD_MIN: usize = if cfg!(any(
     target_arch = "x86_64",
     target_arch = "powerpc64",
     target_arch = "s390x",
     target_arch = "wasm32",
-    all(target_arch = "x86", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2", not(opt_size)),
     all(
         any(target_arch = "aarch64", target_arch = "loongarch64"),
         not(target_os = "none")
@@ -198,8 +199,13 @@ pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const UNROLL: usize = 4;
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
 
-    if buf.len() >= FOLD_MIN {
-        return update_fold(prev, buf);
+    // Unoptimized builds keep the tables: the fold is several times slower without inlining.
+    if !cfg!(opt_level_0) && buf.len() >= BITS_MIN {
+        return if RING && buf.len() >= FOLD_MIN {
+            update_fold(prev, buf)
+        } else {
+            fold_bits(prev, buf)
+        };
     }
 
     let mut crc = !prev;
@@ -260,6 +266,88 @@ pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {
     !crc
 }
 
+// Bit-scale folding
+//
+// The multiple that the ring adds is the eighth power of `x^300 + x^155 + x^117 + x^89 + 1`, which
+// is itself a multiple of the CRC polynomial. Added to the message bit by bit, it clears a bit and
+// XORs it into the bits 145, 183, 211, and 300 places later. On 64-bit words, each word then takes
+// shifted copies of the four words from two to five before it, so the fold keeps five words instead
+// of a ring and leaves the tables only the last 40 to 47 bytes. With 32-bit registers, it's slower
+// than the tables.
+
+/// Whether the ring folds inputs of at least `FOLD_MIN` bytes. Its loops need unrolling. Without it,
+/// in size-optimized builds and in wasm at `opt-level` 1, the bit-scale fold is faster at every
+/// length.
+const RING: bool = !cfg!(any(opt_size, all(target_arch = "wasm32", opt_level_1)));
+/// Shortest input for the bit-scale fold. In wasm, it beats the tables well before the ring does,
+/// and it finishes what the ring leaves. It wins from 128 bytes, but that threshold makes the
+/// compiler rearrange the table loop, which slows down shorter inputs.
+const BITS_MIN: usize = if cfg!(all(target_arch = "wasm32", not(opt_size))) {
+    192
+} else {
+    FOLD_MIN
+};
+
+/// Reads the little-endian word at the start of `bytes`.
+#[inline(always)]
+fn le_word(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
+/// What the words two, three, four and five places back carry into a word.
+#[inline(always)]
+fn carry(w5: u64, w4: u64, w3: u64, w2: u64) -> u64 {
+    (w2 << 17)
+        ^ (w2 << 55)
+        ^ (w3 >> 47)
+        ^ (w3 >> 9)
+        ^ (w3 << 19)
+        ^ (w4 >> 45)
+        ^ (w4 << 44)
+        ^ (w5 >> 20)
+}
+
+/// Folds all but the last 40 bytes of the whole words of `buf` at bit scale, then finishes with the
+/// tables. `buf` is at least 40 bytes long.
+#[inline(never)]
+fn fold_bits(prev: u32, buf: &[u8]) -> u32 {
+    let (words, tail) = buf.split_at(buf.len() & !7);
+    let (head, last) = words.split_at(words.len().saturating_sub(40));
+    // The last five words folded, oldest first, and the state, which goes into the first word.
+    let [mut a, mut b, mut c, mut d, mut e] = [0; 5];
+    let mut state = u64::from(!prev);
+    // Five words at a time, so that each lands in the register of the word five places back, which
+    // it no longer needs: none moves between registers.
+    let mut blocks = head.chunks_exact(40);
+    for x in &mut blocks {
+        a = le_word(x) ^ state ^ carry(a, b, c, d);
+        state = 0;
+        b = le_word(&x[8..]) ^ carry(b, c, d, e);
+        c = le_word(&x[16..]) ^ carry(c, d, e, a);
+        d = le_word(&x[24..]) ^ carry(d, e, a, b);
+        e = le_word(&x[32..]) ^ carry(e, a, b, c);
+    }
+    for x in blocks.remainder().chunks_exact(8) {
+        let next = le_word(x) ^ state ^ carry(a, b, c, d);
+        state = 0;
+        [a, b, c, d, e] = [b, c, d, e, next];
+    }
+    // The last five words take what the words before them carry, and keep their own.
+    let mut out = [0; 40];
+    for (x, o) in last.chunks_exact(8).zip(out.chunks_exact_mut(8)) {
+        o.copy_from_slice(&(le_word(x) ^ state ^ carry(a, b, c, d)).to_le_bytes());
+        state = 0;
+        [a, b, c, d, e] = [b, c, d, e, 0];
+    }
+    let mut crc = fold_8(fold_16(fold_16(0, &out), &out[16..]), &out[32..]);
+    let mut tail = tail;
+    if tail.len() >= 4 {
+        crc = fold_4(crc, tail);
+        tail = &tail[4..];
+    }
+    update_slow(!crc, tail)
+}
+
 #[cfg(test)]
 mod test {
     #[test]
@@ -295,6 +383,18 @@ mod test {
             let bytes = &data[len % 8..][..len];
             let slow = super::update_slow(crc, bytes);
             assert_eq!(super::update_fold(crc, bytes), slow, "{len}");
+        }
+    }
+
+    // Every length from the shortest that the bit-scale fold takes to a few times `FOLD_MIN`.
+    #[test]
+    fn fold_bits_is_the_same_as_slow() {
+        let data: Vec<u8> = (0..4096u32).map(|i| ((i * 0x9E37) >> 11) as u8).collect();
+        for len in 40..2200 {
+            let crc = (len as u32).wrapping_mul(0x9E37_79B9);
+            let bytes = &data[len % 8..][..len];
+            let slow = super::update_slow(crc, bytes);
+            assert_eq!(super::fold_bits(crc, bytes), slow, "{len}");
         }
     }
 }
