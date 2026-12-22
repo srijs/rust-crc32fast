@@ -55,16 +55,19 @@ enum Kind {
 
 #[cfg(feature = "std")]
 impl Kind {
-    /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
+    /// Encodes `kind` for `State::detect`'s cache, which reserves 4 for "not detected yet".
+    ///
+    /// A kernel's code equals its discriminant, so `decode` compiles to a range check instead of a
+    /// jump table.
     #[inline]
     fn encode(kind: Option<Kind>) -> u8 {
         match kind {
-            None => 1,
-            Some(Kind::Sse) => 2,
+            Some(Kind::Sse) => 0,
             #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx2) => 3,
+            Some(Kind::Avx2) => 1,
             #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512) => 4,
+            Some(Kind::Avx512) => 2,
+            None => 3,
         }
     }
 
@@ -72,13 +75,13 @@ impl Kind {
     #[inline]
     fn decode(code: u8) -> Option<Kind> {
         match code {
-            2 => Some(Kind::Sse),
+            0 => Some(Kind::Sse),
             #[cfg(stable_vpclmulqdq)]
-            3 => Some(Kind::Avx2),
+            1 => Some(Kind::Avx2),
             #[cfg(stable_vpclmulqdq)]
-            4 => Some(Kind::Avx512),
+            2 => Some(Kind::Avx512),
             _ => {
-                debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
+                debug_assert_eq!(code, 3, "code from `encode` has no `decode` arm");
                 None
             }
         }
@@ -133,11 +136,11 @@ impl State {
     fn detect() -> Option<Kind> {
         use core::sync::atomic::{AtomicU8, Ordering};
 
-        // 0 = not detected yet, else `Kind::encode` of the result. Racing threads store the same
+        // 4 = not detected yet, else `Kind::encode` of the result. Racing threads store the same
         // value, so relaxed ordering is enough.
-        static CACHE: AtomicU8 = AtomicU8::new(0);
+        static CACHE: AtomicU8 = AtomicU8::new(4);
         match CACHE.load(Ordering::Relaxed) {
-            0 => {
+            4 => {
                 let kind = Self::detect_uncached();
                 CACHE.store(Kind::encode(kind), Ordering::Relaxed);
                 kind
