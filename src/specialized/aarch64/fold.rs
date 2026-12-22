@@ -20,6 +20,7 @@
 use super::arch;
 use super::{FOLD_1024, FOLD_128, FOLD_2048, FOLD_256, FOLD_512};
 use crate::combine::{fold_keys, next_fold_keys};
+use crate::specialized::Aligned;
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the streams of `fold_long`.
@@ -50,7 +51,7 @@ static KEYS: [u128; 16 * ROW + MAX_SHORT] = {
 };
 
 /// `KEEP[n..][..16]` is the mask that keeps the top `n` bytes of a vector, 0 to 16.
-static KEEP: [u8; 32] = {
+static KEEP: Aligned<[u8; 32]> = Aligned({
     let mut mask = [0xFF; 32];
     let mut i = 0;
     while i < 16 {
@@ -58,11 +59,11 @@ static KEEP: [u8; 32] = {
         i += 1;
     }
     mask
-};
+});
 
 /// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `fold_tiny` loads to the top of a
 /// vector, in their order, and zeroes the rest, as indexes outside the vector give zero.
-static GATHER: [[u8; 16]; 16] = {
+static GATHER: Aligned<[[u8; 16]; 16]> = Aligned({
     let mut index = [[0xFF; 16]; 16];
     let mut n = 0;
     while n < 16 {
@@ -84,7 +85,7 @@ static GATHER: [[u8; 16]; 16] = {
         n += 1;
     }
     index
-};
+});
 
 /// The first 16 bytes of `bytes` as a vector: one load.
 #[inline]
@@ -149,8 +150,8 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 /// load from takes no branch.
 #[inline]
 fn chunk<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
-    static ZEROS: [u8; 8] = [0; 8];
-    let bytes = data.get(at..at + N).unwrap_or(&ZEROS[..N]);
+    // `KEEP` starts with zeros.
+    let bytes = data.get(at..at + N).unwrap_or(&KEEP.0[..N]);
     bytes.try_into().unwrap()
 }
 
@@ -172,7 +173,7 @@ fn fold_tiny(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     let loaded = arch::vreinterpretq_u64_p128(u128::from(low) | u128::from(high) << 64);
     let bytes = arch::vqtbl1q_u8(
         arch::vreinterpretq_u8_u64(loaded),
-        arch::vreinterpretq_u8_u64(load(&GATHER[n])),
+        arch::vreinterpretq_u8_u64(load(&GATHER.0[n])),
     );
     fold(x, arch::vreinterpretq_u64_u8(bytes), keys_from(keys_at(n)))
 }
@@ -198,7 +199,7 @@ fn fold_tail(
 ) -> arch::uint64x2_t {
     debug_assert!((1..=TAIL).contains(&n) && n <= data.len() && data.len() >= 16);
     let (from, last) = (data.len() - n, data.len() - 16);
-    let keep = load(&KEEP[(n - 1) % 16 + 1..]);
+    let keep = load(&KEEP.0[(n - 1) % 16 + 1..]);
     sum = arch::veorq_u64(sum, arch::vandq_u64(load(&data[last..]), keep));
     for i in 0..3 {
         let vector = load(&data[(from + 16 * i).min(last)..]);

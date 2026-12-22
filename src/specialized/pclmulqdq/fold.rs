@@ -19,6 +19,7 @@ use super::{K1, K2};
 #[cfg(stable_vpclmulqdq)]
 use super::{K_1024_HIGH, K_1024_LOW, K_2048_HIGH, K_2048_LOW, MIN_AVX512_BYTES};
 use crate::combine::{fold_keys, next_fold_keys};
+use crate::specialized::Aligned;
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the kernel that folds four vectors at a time.
@@ -48,7 +49,7 @@ static KEYS: [[u64; 2]; 16 * ROW + SHORT] = {
 };
 
 /// `KEEP[n..][..16]` is the mask that keeps the top `n` bytes of a vector, 0 to 16.
-static KEEP: [u8; 32] = {
+static KEEP: Aligned<[u8; 32]> = Aligned({
     let mut mask = [0xFF; 32];
     let mut i = 0;
     while i < 16 {
@@ -56,11 +57,11 @@ static KEEP: [u8; 32] = {
         i += 1;
     }
     mask
-};
+});
 
 /// `GATHER[n]` is the `pshufb` mask that moves the `n` bytes that `fold_tiny` loads to the top of
 /// a vector, in their order, and zeroes the rest.
-static GATHER: [[u8; 16]; 16] = {
+static GATHER: Aligned<[[u8; 16]; 16]> = Aligned({
     let mut masks = [[0x80; 16]; 16];
     let mut n = 0;
     while n < 16 {
@@ -82,7 +83,7 @@ static GATHER: [[u8; 16]; 16] = {
         n += 1;
     }
     masks
-};
+});
 
 /// The first 16 bytes of `bytes` as a vector: one load.
 #[inline]
@@ -148,8 +149,8 @@ pub(super) fn start(crc: u32, first: &[u8; 16]) -> arch::__m128i {
 /// load from takes no branch.
 #[inline]
 fn chunk<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
-    static ZEROS: [u8; 8] = [0; 8];
-    let bytes = data.get(at..at + N).unwrap_or(&ZEROS[..N]);
+    // `KEEP` starts with zeros.
+    let bytes = data.get(at..at + N).unwrap_or(&KEEP.0[..N]);
     bytes.try_into().unwrap()
 }
 
@@ -170,7 +171,7 @@ fn fold_tiny(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
         | u64::from(u8::from_le_bytes(chunk(data, n & 14))) << 48;
     let bytes = arch::_mm_shuffle_epi8(
         arch::_mm_set_epi64x(high as i64, low as i64),
-        load(&GATHER[n]),
+        load(&GATHER.0[n]),
     );
     arch::_mm_xor_si128(bytes, fold128(x, keys(KEYS[keys_at(n)])))
 }
@@ -194,7 +195,7 @@ fn tail_vectors(data: &[u8], n: usize) -> [arch::__m128i; 4] {
     debug_assert!((1..=TAIL).contains(&n) && n <= data.len() && data.len() >= 16);
     let (from, last) = (data.len() - n, data.len() - 16);
     let vector = |i: usize| load(&data[(from + 16 * i).min(last)..]);
-    let keep = load(&KEEP[(n - 1) % 16 + 1..]);
+    let keep = load(&KEEP.0[(n - 1) % 16 + 1..]);
     [
         vector(0),
         vector(1),
@@ -346,7 +347,8 @@ fold_into!(
     enable = "avx512f"
 )]
 pub(super) fn fold_into_avx512(x: arch::__m128i, mut data: &[u8]) -> arch::__m128i {
-    debug_assert!(data.len() >= MIN_AVX512_BYTES);
+    // An accumulator that starts with this input takes its first 16 bytes.
+    debug_assert!(data.len() >= MIN_AVX512_BYTES - 16);
     let x = fold_long_avx512(x, &mut data);
     fold_into_avx2(x, data)
 }

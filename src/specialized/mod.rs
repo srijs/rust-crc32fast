@@ -1,3 +1,10 @@
+/// A table whose alignment keeps each load from it inside one memory page. An Apple CPU is slow to
+/// load from two at once.
+#[cfg(safe_arch_intrinsics)]
+#[allow(dead_code)] // targets without a kernel that folds
+#[repr(align(32))]
+struct Aligned<T>(T);
+
 // The SIMD backends are the only modules allowed to use `unsafe`.
 cfg_if::cfg_if! {
     if #[cfg(all(

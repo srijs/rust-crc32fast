@@ -202,10 +202,10 @@ impl State {
                 if let Some((x, data)) = folding {
                     return Sum::Acc(Acc(match self.kind {
                         Kind::Sse => fold::fold_into(x, data),
-                        // 512-bit vectors start at `MIN_AVX512_BYTES`. Below it, the kernels
-                        // are one.
+                        // 512-bit vectors start at `MIN_AVX512_BYTES`, of which `start` may have
+                        // taken 16. Below it, the kernels are one.
                         #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx512 if data.len() >= MIN_AVX512_BYTES => {
+                        Kind::Avx512 if data.len() >= MIN_AVX512_BYTES - 16 => {
                             fold::fold_into_avx512(x, data)
                         }
                         #[cfg(stable_vpclmulqdq)]
