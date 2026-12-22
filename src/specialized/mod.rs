@@ -1,3 +1,22 @@
+/// Repeats a block for each index, written out. LLVM unrolls such a loop over an array of vectors
+/// only at opt-level 3, and otherwise keeps the array in memory.
+#[cfg(safe_arch_intrinsics)]
+#[allow(unused_macros)] // targets without a kernel that folds
+macro_rules! each {
+    ($i:ident in 0..2 $b:block) => { each!($i in [0 1] $b) };
+    ($i:ident in 0..4 $b:block) => { each!($i in [0 1 2 3] $b) };
+    ($i:ident in 0..8 $b:block) => { each!($i in [0 1 2 3 4 5 6 7] $b) };
+    ($i:ident in 0..16 $b:block) => {
+        each!($i in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] $b)
+    };
+    ($i:ident in [$($n:literal)*] $b:block) => {
+        $({
+            let $i = $n;
+            $b
+        })*
+    };
+}
+
 /// A table whose alignment keeps each load from it inside one memory page. An Apple CPU is slow to
 /// load from two at once.
 #[cfg(safe_arch_intrinsics)]
@@ -58,7 +77,7 @@ pub enum Sum {
 
 impl Sum {
     /// The CRC, of a `Sum` from an `update` that wasn't told to fold.
-    #[inline]
+    #[inline(always)]
     pub fn crc(self) -> u32 {
         match self {
             Sum::Crc(crc) => crc,

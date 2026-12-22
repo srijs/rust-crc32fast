@@ -56,9 +56,17 @@ mod table;
 /// Check out [`Hasher`] for more advanced use-cases.
 #[inline]
 pub fn hash(buf: &[u8]) -> u32 {
-    let mut h = Hasher::new();
-    h.update(buf);
-    h.finalize()
+    use specialized::State;
+
+    // What a new `Hasher` does with its first input, without the copies of the `Hasher` that an
+    // unoptimized program makes.
+    let init = DEFAULT_INIT_STATE;
+    match State::new() {
+        None => baseline::update_fast_16(init, buf),
+        #[allow(clippy::absurd_extreme_comparisons)] // without a kernel that folds
+        Some(spec) if FOLDS && buf.len() >= State::MIN_FOLD_BYTES => spec.eager(init, buf),
+        Some(spec) => spec.update_short(init, buf),
+    }
 }
 
 #[derive(Clone)]
@@ -78,6 +86,9 @@ pub struct Hasher {
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
+/// The padding of a `Hasher`. Written in place, it costs a call to `memset` at opt-level 0.
+const PAD: [u8; 2] = [0; 2];
+
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Fresh`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
 
@@ -86,6 +97,15 @@ const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
 #[repr(packed)]
 struct Packed {
     acc: specialized::Acc,
+}
+
+impl Packed {
+    /// The CRC of the input that the accumulator holds.
+    #[cfg_attr(not(dev_profile), inline(always))]
+    fn crc(self, spec: specialized::State) -> u32 {
+        spec.update(specialized::Sum::Acc(self.acc), &[], false)
+            .crc()
+    }
 }
 
 /// How a `Hasher` takes its next long input.
@@ -99,6 +119,32 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
+}
+
+/// `Mode::Fresh` and `Mode::Primed`. Written in place, each costs a stalled load at opt-level 0.
+/// From a constant, each costs a longer store at the others.
+#[cfg(dev_profile)]
+const FRESH: Mode = Mode::Fresh;
+#[cfg(dev_profile)]
+const PRIMED: Mode = Mode::Primed;
+#[cfg(not(dev_profile))]
+use Mode::{Fresh as FRESH, Primed as PRIMED};
+
+/// Folds `buf` into `acc`.
+#[cfg(folding_first)]
+#[cfg_attr(not(dev_profile), inline(always))]
+fn fold(spec: specialized::State, acc: specialized::Acc, buf: &[u8]) -> specialized::Acc {
+    match spec.update(specialized::Sum::Acc(acc), buf, true) {
+        specialized::Sum::Acc(acc) => acc,
+        // Never happens: an accumulator stays one.
+        specialized::Sum::Crc(_) => acc,
+    }
+}
+
+/// Adds `buf` to `sum`, which becomes an accumulator if the CPU can fold.
+#[cfg_attr(not(dev_profile), inline(always))]
+fn start(spec: specialized::State, sum: specialized::Sum, buf: &[u8]) -> specialized::Sum {
+    spec.update(sum, buf, true)
 }
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
@@ -133,8 +179,14 @@ impl Hasher {
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
     #[inline]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
-        Self::internal_new_specialized(init, amount)
-            .unwrap_or_else(|| Self::internal_new_baseline(init, amount))
+        Hasher {
+            amount,
+            state: init,
+            spec: specialized::State::new(),
+            _pad: PAD,
+            mode: FRESH,
+            _align: [],
+        }
     }
 
     #[doc(hidden)]
@@ -145,8 +197,8 @@ impl Hasher {
             amount,
             state: init,
             spec: None,
-            _pad: [0; 2],
-            mode: Mode::Fresh,
+            _pad: PAD,
+            mode: FRESH,
             _align: [],
         }
     }
@@ -159,8 +211,8 @@ impl Hasher {
             amount,
             state: init,
             spec: Some(specialized::State::new()?),
-            _pad: [0; 2],
-            mode: Mode::Fresh,
+            _pad: PAD,
+            mode: FRESH,
             _align: [],
         })
     }
@@ -180,14 +232,33 @@ impl Hasher {
             }
             Some(spec) => spec,
         };
-        let long = FOLDS && buf.len() >= State::MIN_FOLD_BYTES;
+        let short = !FOLDS || buf.len() < State::MIN_FOLD_BYTES;
+        // An accumulator takes input of any length. This test comes first in a dev build, for the
+        // least work, and at opt-levels 1 and `s`, where the compiler then keeps the accumulator
+        // in a register through a loop of updates. It also comes first where an accumulator passes
+        // as two halves: the compiler would otherwise load both at once, which waits for their
+        // stores.
+        #[cfg(folding_first)]
+        {
+            if let Mode::Folding(packed) = &mut self.mode {
+                #[allow(unreachable_code)] // without a kernel that folds
+                {
+                    packed.acc = fold(spec, packed.acc, buf);
+                }
+                return;
+            }
+            if short {
+                self.state = spec.update_short(self.state, buf);
+                return;
+            }
+        }
         // Where an accumulator takes short input too, it takes all input.
-        let folds = long || (State::FOLDS_SHORT && matches!(self.mode, Mode::Folding(_)));
+        let folds = !short || (State::FOLDS_SHORT && matches!(self.mode, Mode::Folding(_)));
         if !folds {
             if let Mode::Folding(Packed { acc }) = self.mode {
                 // Too short for the kernel: reduce, and go on from the CRC.
                 unlikely();
-                self.mode = Mode::Primed;
+                self.mode = PRIMED;
                 self.state = spec.update(Sum::Acc(acc), buf, false).crc();
                 return;
             }
@@ -196,7 +267,7 @@ impl Hasher {
             // The first long input runs straight to a CRC: one `update` and `finalize` is the
             // common use.
             self.state = spec.eager(self.state, buf);
-            self.mode = Mode::Primed;
+            self.mode = PRIMED;
         } else {
             // Long input after the first is folded into an accumulator, which nothing reduces
             // to a CRC until something asks for the CRC: more input only needs the accumulator.
@@ -204,7 +275,7 @@ impl Hasher {
                 Mode::Folding(Packed { acc }) => Sum::Acc(acc),
                 _ => Sum::Crc(self.state),
             };
-            match spec.update(sum, buf, true) {
+            match start(spec, sum, buf) {
                 Sum::Acc(acc) => self.mode = Mode::Folding(Packed { acc }),
                 // The CPU can't fold.
                 Sum::Crc(state) => self.state = state,
@@ -213,12 +284,10 @@ impl Hasher {
     }
 
     /// The CRC of the input so far.
-    #[inline]
+    #[inline(always)]
     fn current(&self) -> u32 {
-        match (self.spec, self.mode) {
-            (Some(spec), Mode::Folding(Packed { acc })) => {
-                spec.update(specialized::Sum::Acc(acc), &[], false).crc()
-            }
+        match (self.spec, &self.mode) {
+            (Some(spec), Mode::Folding(packed)) => packed.crc(spec),
             _ => self.state,
         }
     }
@@ -256,7 +325,7 @@ impl Hasher {
     pub fn reset(&mut self) {
         self.state = 0;
         self.amount = 0;
-        self.mode = Mode::Fresh;
+        self.mode = FRESH;
     }
 
     /// Combine the hash state with the hash state for the subsequent block of bytes.
@@ -264,7 +333,7 @@ impl Hasher {
         self.amount += other.amount;
         self.state = combine::combine(self.current(), other.current(), other.amount);
         if let Mode::Folding(_) = self.mode {
-            self.mode = Mode::Primed;
+            self.mode = PRIMED;
         }
     }
 }

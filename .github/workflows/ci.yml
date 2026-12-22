@@ -29,6 +29,11 @@ jobs:
         run: rustup update stable --no-self-update
       - name: Test in debug mode
         run: cargo test --no-fail-fast
+      # `build.rs` leaves out the folding kernels at opt-level 0.
+      - name: Test in debug mode with every kernel
+        run: cargo test --no-fail-fast
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
       - name: Test in release mode
         run: cargo test --no-fail-fast --release
       - name: Check with no default features
@@ -101,6 +106,8 @@ jobs:
         run: RUSTFLAGS="-Z sanitizer=address" cargo +nightly test --lib --target x86_64-unknown-linux-gnu
         env:
           ASAN_OPTIONS: "detect_odr_violation=0 detect_leaks=0"
+          # `build.rs` leaves out the folding kernels at opt-level 0.
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
           RUST_BACKTRACE: "1"
   cross-test:
     name: cross-test
@@ -120,6 +127,9 @@ jobs:
         run: cargo install --force cross
       - name: Test
         run: cross test --target=${{ matrix.target }}
+      # `build.rs` leaves out the folding kernels at opt-level 0.
+      - name: Test in release mode
+        run: cross test --target=${{ matrix.target }} --release
       - name: Check with no default features
         run: cross check --target=${{ matrix.target }} --no-default-features
   cross-check:

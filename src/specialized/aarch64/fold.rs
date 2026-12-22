@@ -216,17 +216,22 @@ fn fold_tail(
 /// which an Apple M4 gets wrong often enough to double the time for two blocks.
 #[inline]
 #[target_feature(enable = "aes")]
-fn fold_blocks(data: &[u8], k: &[u128]) -> arch::uint64x2_t {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks(mut data: &[u8], mut k: &[u128]) -> arch::uint64x2_t {
     let mut sum = arch::vdupq_n_u64(0);
-    for _ in 0..MAX_SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..4 {
-            let vector = load(&block[16 * i..]);
-            sum = fold(vector, sum, arch::vreinterpretq_u64_p128(k[i]));
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..4 {
+                let vector = load(&block[16 * i..]);
+                sum = fold(vector, sum, arch::vreinterpretq_u64_p128(four[i]));
+            });
+            (data, k) = (rest, more);
+        });
     }
     sum
 }
@@ -321,32 +326,31 @@ fn fold_long<const N: usize>(
 ) -> (arch::uint64x2_t, &[u8]) {
     debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
     let k = keys(k);
-    let mut v = [x; N];
-    for s in v.iter_mut() {
+    let mut first = [x; N];
+    for s in first.iter_mut() {
         *s = get(&mut data);
     }
+    // The compiler can keep this copy in registers where it doesn't unroll the loop above.
+    let mut v = first;
     v[N - 1] = fold(x, v[N - 1], k);
 
     // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
     // 8 streams another way on Linux, which a Neoverse N2 runs 8% slower.
     while data.len() >= 16 * N {
-        let (round, rest) = data.split_at(16 * N);
-        for i in 0..N {
-            v[i] = fold(v[i], load(&round[16 * i..]), k);
-        }
-        data = rest;
+        each!(i in 0..16 {
+            if i < N {
+                v[i] = fold(v[i], load(&data[16 * i..]), k);
+            }
+        });
+        data = &data[16 * N..];
     }
 
     // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
     if N == 16 {
         let k = keys(FOLD_1024);
-        for i in 0..8 {
-            v[i + 8] = fold(v[i], v[i + 8], k);
-        }
+        each!(i in 0..8 { v[i + 8] = fold(v[i], v[i + 8], k) });
         if data.len() >= 16 * 8 {
-            for s in v[8..].iter_mut() {
-                *s = fold(*s, get(&mut data), k);
-            }
+            each!(i in 0..8 { v[i + 8] = fold(v[i + 8], get(&mut data), k) });
         }
     }
 

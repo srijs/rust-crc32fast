@@ -15,7 +15,7 @@
 #![allow(clippy::incompatible_msrv)]
 
 use super::arch;
-use super::{K1, K2};
+use super::{BARRETT_G, BARRETT_MU, K1, K2, K3, K4};
 #[cfg(stable_vpclmulqdq)]
 use super::{K_1024_HIGH, K_1024_LOW, K_2048_HIGH, K_2048_LOW, MIN_AVX512_BYTES};
 use crate::combine::{fold_keys, next_fold_keys};
@@ -34,14 +34,15 @@ const ROW: usize = SHORT + 4;
 /// The keys that fold a vector forward by each count of bytes, from 1 to 15 more than `SHORT`
 /// vectors, where `keys_at` finds them. A row holds the counts with one remainder by 16, from the
 /// most bytes down, then zeros: the keys for `n` bytes are followed by those for 16 bytes fewer,
-/// then 32 and so on, which are zero from no bytes down. The last `SHORT` entries only pad: with
-/// them, the compiler can tell that every index is inside.
-static KEYS: [[u64; 2]; 16 * ROW + SHORT] = {
-    let mut keys = [[0; 2]; 16 * ROW + SHORT];
+/// then 32 and so on, which are zero from no bytes down. An entry is both keys as one value, the
+/// low key in the low half: below opt-level 3, the compiler would load two of them in pieces. The
+/// last `SHORT` entries only pad: with them, the compiler can tell that every index is inside.
+static KEYS: [u128; 16 * ROW + SHORT] = {
+    let mut keys = [0; 16 * ROW + SHORT];
     let mut k = fold_keys(8);
     let mut n = 1;
     while n < 16 * (SHORT + 1) {
-        keys[ROW * (n % 16) + SHORT - n / 16] = k;
+        keys[ROW * (n % 16) + SHORT - n / 16] = k[0] as u128 | (k[1] as u128) << 64;
         k = next_fold_keys(k);
         n += 1;
     }
@@ -106,8 +107,8 @@ fn get(data: &mut &[u8]) -> arch::__m128i {
 /// A pair of keys as a vector.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn keys(k: [u64; 2]) -> arch::__m128i {
-    arch::_mm_set_epi64x(k[1] as i64, k[0] as i64)
+fn keys(k: u128) -> arch::__m128i {
+    arch::_mm_set_epi64x((k >> 64) as i64, k as i64)
 }
 
 /// The keys that fold a vector `i` vectors forward, 1 to `SHORT`.
@@ -136,6 +137,91 @@ fn fold_onto(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::_
     arch::_mm_xor_si128(arch::_mm_xor_si128(b, t1), t2)
 }
 
+/// An accumulator as an argument or a result.
+#[cfg(vectors_in_registers)]
+mod passed {
+    use super::{arch, fold128};
+
+    pub type Passed = arch::__m128i;
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn pass(x: arch::__m128i) -> Passed {
+        x
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn whole(x: Passed) -> arch::__m128i {
+        x
+    }
+
+    /// The accumulator `x` folded forward by `keys`, onto `sum`.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
+    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
+        arch::_mm_xor_si128(sum, fold128(x, keys))
+    }
+}
+
+/// An accumulator as an argument or a result: its low and its high half. The compiler would pass
+/// a vector through memory, and the next call waits for the accumulator. Floats go in registers.
+#[cfg(not(vectors_in_registers))]
+mod passed {
+    use super::arch;
+
+    pub type Passed = (f64, f64);
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn pass(x: arch::__m128i) -> Passed {
+        let x = arch::_mm_castsi128_pd(x);
+        let high = arch::_mm_unpackhi_pd(x, x);
+        (arch::_mm_cvtsd_f64(x), arch::_mm_cvtsd_f64(high))
+    }
+
+    /// The vector whose low half is `half`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn low(half: f64) -> arch::__m128i {
+        arch::_mm_castpd_si128(arch::_mm_set_sd(half))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn whole(x: Passed) -> arch::__m128i {
+        arch::_mm_unpacklo_epi64(low(x.0), low(x.1))
+    }
+
+    /// The accumulator `x` folded forward by `keys`, onto `sum`: the high half last, as it's
+    /// ready last.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
+    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
+        let sum = arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.0), keys, 0x00));
+        arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.1), keys, 0x10))
+    }
+}
+
+use passed::{fold_in, whole};
+pub(super) use passed::{pass, Passed};
+
+/// Reduces the accumulator `x` to the CRC of the input it holds, as `reduce_128_to_crc` does with
+/// no input left. Out of line, as a `Hasher` has no target features to inline it with.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
+pub(super) fn reduce(x: Passed) -> u32 {
+    let x = whole(x);
+    let x = arch::_mm_xor_si128(
+        arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x10),
+        arch::_mm_srli_si128(x, 8),
+    );
+    let barrett = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
+    let t = arch::_mm_clmulepi64_si128(x, barrett, 0x00);
+    let t = arch::_mm_clmulepi64_si128(t, barrett, 0x10);
+    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
+}
+
 /// Starts a fold from the CRC `crc` of the input so far: returns `first`, the 16 bytes that
 /// follow, as an accumulator that holds that input too. As `calculate` starts: the inverse of the
 /// CRC goes onto the first four bytes.
@@ -158,7 +244,7 @@ fn chunk<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
 /// same for each length, as it is in `fold_tail`.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "ssse3")]
-fn fold_tiny(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
+fn fold_tiny(x: Passed, data: &[u8]) -> Passed {
     let n = data.len();
     debug_assert!(n < 16);
     if n == 0 {
@@ -173,7 +259,7 @@ fn fold_tiny(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
         arch::_mm_set_epi64x(high as i64, low as i64),
         load(&GATHER.0[n]),
     );
-    arch::_mm_xor_si128(bytes, fold128(x, keys(KEYS[keys_at(n)])))
+    pass(fold_in(x, bytes, keys(KEYS[keys_at(n)])))
 }
 
 /// Where `KEYS` holds the keys that fold a vector to the end of `n` more bytes, up to `SHORT`
@@ -185,55 +271,49 @@ fn keys_at(n: usize) -> usize {
     ROW * (n % 16) + SHORT - n / 16
 }
 
-/// The vectors that hold the last `n` bytes of `data`, 1 to `TAIL`, where `data` has 16 bytes or
-/// more. The first three start 0, 16 and 32 bytes into them, and each that would pass the end of
-/// `data` moves back to end there, where its keys are zero. The last one ends `data`, with only
-/// the bytes that no other vector folds.
+/// The vector that starts `at` bytes, 0, 16 or 32, into the last `n` bytes of `data`, which has 16
+/// to `TAIL` bytes. One that would pass the end of `data` has keys of zero, so it can hold any
+/// bytes.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn tail_vectors(data: &[u8], n: usize) -> [arch::__m128i; 4] {
-    debug_assert!((1..=TAIL).contains(&n) && n <= data.len() && data.len() >= 16);
-    let (from, last) = (data.len() - n, data.len() - 16);
-    let vector = |i: usize| load(&data[(from + 16 * i).min(last)..]);
-    let keep = load(&KEEP.0[(n - 1) % 16 + 1..]);
-    [
-        vector(0),
-        vector(1),
-        vector(2),
-        arch::_mm_and_si128(load(&data[last..]), keep),
-    ]
+fn tail_vector(data: &[u8], n: usize, at: usize) -> arch::__m128i {
+    // Where `data` has `TAIL` bytes, the limit makes the test in `chunk` redundant.
+    load(&chunk::<16>(data, (data.len() - n + at).min(TAIL - 16)))
 }
 
-/// Folds the last `n` bytes of `data`, as `tail_vectors` takes them, into the accumulator `x`,
-/// with the keys `k` for it and for each of the first three vectors. `sum` is what the bytes
+/// The vector that ends `data`, with only those of its last `n` bytes that no `tail_vector` folds.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn tail_end(data: &[u8], n: usize) -> arch::__m128i {
+    let keep = load(&KEEP.0[(n - 1) % 16 + 1..]);
+    arch::_mm_and_si128(load(data.last_chunk::<16>().unwrap()), keep)
+}
+
+/// Folds the last `n` bytes of `data`, as `tail_vector` and `tail_end` take them, into the
+/// accumulator `x`, with the keys `k` for it and for each `tail_vector`. `sum` is what the bytes
 /// before them fold to.
 ///
 /// The work is the same for each count of bytes, so the CPU has no branch to guess wrong when lengths vary.
 /// Each vector folds straight to the end of `data` with the keys for its distance in bytes, so
-/// no fold waits for another: the next call waits for one multiply and the XORs.
+/// no fold waits for another: the next call waits for one multiply and two XORs. That multiply
+/// comes last, as the compiler chains the XORs in the order of the multiplies. Each vector loads
+/// right before its own: a function on Windows has to save the vector registers after the sixth.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_tail(
-    x: arch::__m128i,
-    sum: arch::__m128i,
-    data: &[u8],
-    n: usize,
-    k: [[u64; 2]; 4],
-) -> arch::__m128i {
-    let v = tail_vectors(data, n);
-    let sum = arch::_mm_xor_si128(
-        arch::_mm_xor_si128(sum, v[3]),
-        arch::_mm_xor_si128(
-            fold128(v[0], keys(k[1])),
-            arch::_mm_xor_si128(fold128(v[1], keys(k[2])), fold128(v[2], keys(k[3]))),
-        ),
-    );
-    arch::_mm_xor_si128(sum, fold128(x, keys(k[0])))
+fn fold_tail(x: Passed, sum: arch::__m128i, data: &[u8], n: usize, k: [u128; 4]) -> Passed {
+    debug_assert!((1..=data.len()).contains(&n) && (16..=TAIL).contains(&data.len()));
+    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 0), keys(k[1])));
+    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 16), keys(k[2])));
+    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 32), keys(k[3])));
+    let sum = arch::_mm_xor_si128(sum, tail_end(data, n));
+    pass(fold_in(x, sum, keys(k[0])))
 }
 
 /// `fold_tail` that multiplies two of the vectors at a time, on a CPU that multiplies wide
 /// vectors and mostly waits for the multiplier. The accumulator stays on its own: packed with a
-/// vector, its product would wait to be taken out of the pair, and the next call waits for it.
+/// vector, its product would wait to be taken out of the pair, and the next call waits for it. So
+/// its multiply comes first, and the XORs of the rest are wide: the compiler would chain narrow
+/// ones onto that product.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(
@@ -243,26 +323,19 @@ fn fold_tail(
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-fn fold_tail_avx2(
-    x: arch::__m128i,
-    sum: arch::__m128i,
-    data: &[u8],
-    n: usize,
-    k: [[u64; 2]; 4],
-) -> arch::__m128i {
-    let v = tail_vectors(data, n);
-    let far = fold256(arch::_mm256_set_m128i(v[2], v[1]), keys256(k[2], k[3]));
-    let rest = arch::_mm_xor_si128(
-        arch::_mm_xor_si128(sum, v[3]),
-        arch::_mm_xor_si128(
-            arch::_mm_xor_si128(
-                arch::_mm256_castsi256_si128(far),
-                arch::_mm256_extracti128_si256(far, 1),
-            ),
-            fold128(v[0], keys(k[1])),
-        ),
+fn fold_tail_avx2(x: Passed, sum: arch::__m128i, data: &[u8], n: usize, k: [u128; 4]) -> Passed {
+    debug_assert!((1..=data.len()).contains(&n) && (16..=TAIL).contains(&data.len()));
+    let x = fold_in(x, arch::_mm_setzero_si128(), keys(k[0]));
+    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 0), keys(k[1])));
+    let sum = arch::_mm_xor_si128(sum, tail_end(data, n));
+    let far = fold256(
+        arch::_mm256_set_m128i(tail_vector(data, n, 32), tail_vector(data, n, 16)),
+        keys256(k[2], k[3]),
     );
-    arch::_mm_xor_si128(rest, fold128(x, keys(k[0])))
+    let high = arch::_mm256_zextsi128_si256(arch::_mm256_extracti128_si256(far, 1));
+    let sum = arch::_mm256_xor_si256(arch::_mm256_zextsi128_si256(sum), far);
+    let sum = arch::_mm256_castsi256_si128(arch::_mm256_xor_si256(sum, high));
+    pass(arch::_mm_xor_si128(x, sum))
 }
 
 /// Generates `fold_into` for one kernel. `$tail` is its `fold_tail` and `$many` its `fold_many`.
@@ -270,14 +343,16 @@ fn fold_tail_avx2(
 macro_rules! fold_into {
     ($(#[$attr:meta])* $name:ident, $tail:ident, $many:ident, $far:ident, $long:ident) => {
         /// Returns the accumulator `x` with `data` added: the input it holds, without reducing it
-        /// to a CRC.
+        /// to a CRC. Out of line: in `$far`, the compiler would compute its addresses inside the
+        /// loop.
         $(#[$attr])*
-        pub(super) fn $name(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
+        #[inline(never)]
+        pub(super) fn $name(x: Passed, data: &[u8]) -> Passed {
             let n = data.len();
             if n <= 16 {
                 if n == 16 {
                     // One whole vector, which input often comes in: no key to look up.
-                    arch::_mm_xor_si128(load(data), fold128(x, forward(1)))
+                    pass(fold_in(x, load(data), forward(1)))
                 } else {
                     fold_tiny(x, data)
                 }
@@ -296,9 +371,9 @@ macro_rules! fold_into {
         /// that shorter input doesn't pay for the registers it saves.
         $(#[$attr])*
         #[inline(never)]
-        fn $far(x: arch::__m128i, mut data: &[u8]) -> arch::__m128i {
-            let x = $long(x, &mut data);
-            $name(x, data)
+        fn $far(x: Passed, mut data: &[u8]) -> Passed {
+            let x = $long(whole(x), &mut data);
+            $name(pass(x), data)
         }
     };
 }
@@ -346,11 +421,11 @@ fold_into!(
     enable = "vpclmulqdq",
     enable = "avx512f"
 )]
-pub(super) fn fold_into_avx512(x: arch::__m128i, mut data: &[u8]) -> arch::__m128i {
+pub(super) fn fold_into_avx512(x: Passed, mut data: &[u8]) -> Passed {
     // An accumulator that starts with this input takes its first 16 bytes.
     debug_assert!(data.len() >= MIN_AVX512_BYTES - 16);
-    let x = fold_long_avx512(x, &mut data);
-    fold_into_avx2(x, data)
+    let x = fold_long_avx512(whole(x), &mut data);
+    fold_into_avx2(pass(x), data)
 }
 
 /// Generates `fold_many`, which is `fold_into` for more than `TAIL` bytes, up to `SHORT` vectors
@@ -360,7 +435,7 @@ macro_rules! fold_many {
     ($(#[$attr:meta])* $name:ident, $blocks:ident, $tail:ident) => {
         $(#[$attr])*
         #[inline(never)]
-        fn $name(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
+        fn $name(x: Passed, data: &[u8]) -> Passed {
             let n = data.len();
             debug_assert!(n > TAIL && n < 16 * (SHORT + 1));
             // The tail takes a byte or more, so the blocks are the whole ones before the last
@@ -404,16 +479,21 @@ fold_many!(
 /// Straight-line code for each block: a loop would end in one more branch for the CPU to guess.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_blocks(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks(mut data: &[u8], mut k: &[u128]) -> arch::__m128i {
     let mut sum = arch::_mm_setzero_si128();
-    for _ in 0..SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..4 {
-            sum = arch::_mm_xor_si128(sum, fold128(load(&block[16 * i..]), keys(k[i])));
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..4 {
+                sum = arch::_mm_xor_si128(sum, fold128(load(&block[16 * i..]), keys(four[i])));
+            });
+            (data, k) = (rest, more);
+        });
     }
     sum
 }
@@ -428,17 +508,22 @@ fn fold_blocks(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-fn fold_blocks_avx2(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks_avx2(mut data: &[u8], mut k: &[u128]) -> arch::__m128i {
     let mut pairs = arch::_mm256_setzero_si256();
-    for _ in 0..SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..2 {
-            let pair = fold256(load256(&block[32 * i..]), keys256(k[2 * i], k[2 * i + 1]));
-            pairs = arch::_mm256_xor_si256(pairs, pair);
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..2 {
+                let k = keys256(four[2 * i], four[2 * i + 1]);
+                pairs = arch::_mm256_xor_si256(pairs, fold256(load256(&block[32 * i..]), k));
+            });
+            (data, k) = (rest, more);
+        });
     }
     arch::_mm_xor_si128(
         arch::_mm256_castsi256_si128(pairs),
@@ -450,13 +535,8 @@ fn fold_blocks_avx2(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(enable = "avx")]
-fn keys256(first: [u64; 2], second: [u64; 2]) -> arch::__m256i {
-    arch::_mm256_set_epi64x(
-        second[1] as i64,
-        second[0] as i64,
-        first[1] as i64,
-        first[0] as i64,
-    )
+fn keys256(first: u128, second: u128) -> arch::__m256i {
+    arch::_mm256_set_m128i(keys(second), keys(first))
 }
 
 /// `fold128` for two vectors at a time.
@@ -608,16 +688,16 @@ fn fold_long_avx512(x: arch::__m128i, data: &mut &[u8]) -> arch::__m128i {
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn keys512(k: &[[u64; 2]]) -> arch::__m512i {
+fn keys512(k: &[u128]) -> arch::__m512i {
     arch::_mm512_set_epi64(
-        k[3][1] as i64,
-        k[3][0] as i64,
-        k[2][1] as i64,
-        k[2][0] as i64,
-        k[1][1] as i64,
-        k[1][0] as i64,
-        k[0][1] as i64,
-        k[0][0] as i64,
+        (k[3] >> 64) as i64,
+        k[3] as i64,
+        (k[2] >> 64) as i64,
+        k[2] as i64,
+        (k[1] >> 64) as i64,
+        k[1] as i64,
+        (k[0] >> 64) as i64,
+        k[0] as i64,
     )
 }
 

@@ -35,16 +35,26 @@ pub enum Acc {}
 pub struct State(());
 
 impl State {
-    /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
-    /// starts one.
-    pub const MIN_FOLD_BYTES: usize = if cfg!(all(
+    /// The least input that starts an accumulator: one vector. The `crc32x` path is faster for up
+    /// to three in a dev build, and at opt-level 3 if the build targets a CPU with `crc32x` that
+    /// isn't an Apple CPU. Without the fold kernel, no input starts one.
+    pub const MIN_FOLD_BYTES: usize = if cfg!(not(all(
         safe_arch_intrinsics,
         target_feature = "neon",
         target_endian = "little"
-    )) {
-        16
-    } else {
+    ))) {
         usize::MAX
+    } else if cfg!(any(
+        dev_profile,
+        all(
+            opt_level_3,
+            target_feature = "crc",
+            not(target_vendor = "apple")
+        )
+    )) {
+        49
+    } else {
+        16
     };
 
     /// An accumulator takes shorter input too: going back to a CRC for it costs two `crc32x`
@@ -88,7 +98,7 @@ impl State {
     /// `update` from a CRC to a CRC, in a function of its own.
     ///
     /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, which
-    /// makes `hash()` of 8 to 48 bytes, which builds a `Hasher` each call, 18-35% faster on an
+    /// makes a new CRC of 8 to 48 bytes, from `hash()` or a `Hasher`, 18-35% faster on an
     /// Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
     /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
     /// this function, costs them 20-30%.
@@ -259,6 +269,7 @@ unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
 }
 
 /// CRCs a byte slice whose length is a multiple of 8, a word at a time.
+#[inline]
 #[target_feature(enable = "crc")]
 unsafe fn crc_quads(crc: u32, quads: &[u8]) -> u32 {
     let mut c = !crc;
@@ -283,6 +294,7 @@ unsafe fn crc_quads(crc: u32, quads: &[u8]) -> u32 {
     !c
 }
 
+#[inline]
 #[target_feature(enable = "crc")]
 unsafe fn crc_bytes(crc: u32, bytes: &[u8]) -> u32 {
     let c = bytes.iter().fold(!crc, |acc, &b| arch::__crc32b(acc, b));

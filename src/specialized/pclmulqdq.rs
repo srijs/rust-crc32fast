@@ -33,7 +33,7 @@ mod fold;
 /// makes one, and takes it back to fold more input into or to reduce.
 #[cfg(safe_arch_intrinsics)]
 #[derive(Clone, Copy)]
-pub struct Acc(arch::__m128i);
+pub struct Acc(fold::Passed);
 
 /// Without the fold kernels, nothing makes an accumulator.
 #[cfg(not(safe_arch_intrinsics))]
@@ -181,12 +181,12 @@ impl State {
     /// From a CRC, an accumulator takes 16 bytes of input to start.
     ///
     /// The accumulator goes in and out by value: a pointer into a `Hasher` would keep the whole
-    /// `Hasher` in memory, and a vector passes in a register.
-    #[inline]
+    /// `Hasher` in memory, and an `Acc` passes in registers.
+    #[inline(always)]
     pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
         // `detect` checked every feature listed on the kernel for `self.kind`, and `kind` can't be
-        // changed after `new`. `fold::start` and `reduce_128_to_crc` need what every `Kind` has.
+        // changed after `new`. The rest of `fold` needs what every `Kind` has.
         unsafe {
             #[cfg(safe_arch_intrinsics)]
             {
@@ -194,7 +194,7 @@ impl State {
                 let folding = match sum {
                     Sum::Acc(acc) if fold => Some((acc.0, buf)),
                     Sum::Crc(state) if fold => match buf.split_first_chunk::<16>() {
-                        Some((first, rest)) => Some((fold::start(state, first), rest)),
+                        Some((first, rest)) => Some((fold::pass(fold::start(state, first)), rest)),
                         None => return Sum::Crc(update_short(state, buf)),
                     },
                     _ => None,
@@ -219,8 +219,7 @@ impl State {
                 Sum::Crc(state) => state,
                 #[cfg(safe_arch_intrinsics)]
                 Sum::Acc(acc) => {
-                    // No input is left to fold, so this reads none.
-                    let state = reduce_128_to_crc(acc.0, &[], &[]);
+                    let state = fold::reduce(acc.0);
                     if buf.is_empty() {
                         return Sum::Crc(state);
                     }
@@ -240,7 +239,7 @@ impl State {
     }
 
     /// `update` from a CRC to a CRC.
-    #[inline]
+    #[inline(always)]
     pub fn eager(&self, state: u32, buf: &[u8]) -> u32 {
         self.update(Sum::Crc(state), buf, false).crc()
     }
@@ -248,7 +247,7 @@ impl State {
     /// Like `eager`, for fewer than `MIN_FOLD_BYTES` bytes when folding is built in, and for
     /// any input when it isn't. No kernel takes input that short, so this skips the choice of
     /// one.
-    #[inline]
+    #[inline(always)]
     pub fn update_short(&self, state: u32, buf: &[u8]) -> u32 {
         if cfg!(safe_arch_intrinsics) {
             update_short(state, buf)
