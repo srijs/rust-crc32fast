@@ -129,8 +129,8 @@ impl State {
     }
 
     /// The kernel for this CPU, if any. Finding it takes up to seven feature checks, each a load
-    /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
-    /// every call, so the answer is cached: after the first call, this is one load.
+    /// and a branch. `Hasher::new` and `crc32fast::hash` ask every time, so the answer is cached:
+    /// after the first call, this is one load.
     #[cfg(feature = "std")]
     #[inline]
     fn detect() -> Option<Kind> {

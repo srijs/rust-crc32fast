@@ -104,7 +104,7 @@ fn combine(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark the one-shot `crc32fast::hash` entry point, including `Hasher` construction.
+/// Benchmark the one-shot `crc32fast::hash` entry point, including the choice of the kernel.
 ///
 /// Callers usually hash small buffers (PNG chunks, zip entries, network frames) this way, so
 /// per-call overhead outside the CRC kernel shows up here.
